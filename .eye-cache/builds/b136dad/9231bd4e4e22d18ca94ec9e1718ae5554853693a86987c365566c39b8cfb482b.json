@@ -1,0 +1,55 @@
+{
+  "target": "codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs:resolve_exec_cwd",
+  "total": 5,
+  "refs": [
+    {
+      "file": "codex-rs/core/src/tools/handlers/unified_exec/exec_command_hook_cwd_tests.rs",
+      "line": 1,
+      "kind": "import",
+      "preview": "use super::resolve_exec_cwd;",
+      "confidence": "medium",
+      "confidence_reason": "tree-sitter syntax-level analysis"
+    },
+    {
+      "file": "codex-rs/core/src/tools/handlers/unified_exec/exec_command_hook_cwd_tests.rs",
+      "line": 18,
+      "kind": "caller",
+      "preview": "resolve_exec_cwd(&base, workdir).unwrap(),",
+      "confidence": "medium",
+      "confidence_reason": "tree-sitter syntax-level analysis"
+    },
+    {
+      "file": "codex-rs/core/src/tools/handlers/unified_exec/exec_command_hook_cwd_tests.rs",
+      "line": 24,
+      "kind": "caller",
+      "preview": "resolve_exec_cwd(&windows, Some(\"child\")).unwrap(),",
+      "confidence": "medium",
+      "confidence_reason": "tree-sitter syntax-level analysis"
+    },
+    {
+      "file": "codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs",
+      "line": 198,
+      "kind": "caller",
+      "preview": "let cwd = resolve_exec_cwd(&native_environment_cwd, environment_args.workdir.as_deref())?;",
+      "confidence": "medium",
+      "confidence_reason": "tree-sitter syntax-level analysis"
+    },
+    {
+      "file": "codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs",
+      "line": 527,
+      "kind": "caller",
+      "preview": "let cwd = resolve_exec_cwd(environment.cwd(), environment_args.workdir.as_deref()).ok()?;",
+      "confidence": "medium",
+      "confidence_reason": "tree-sitter syntax-level analysis"
+    }
+  ],
+  "confidence_summary": {
+    "high": 0,
+    "medium": 5,
+    "low": 0
+  },
+  "caller_confidence": {
+    "high": 0,
+    "low": 0
+  }
+}

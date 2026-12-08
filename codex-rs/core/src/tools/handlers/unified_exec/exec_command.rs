@@ -43,6 +43,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_chars;
 
 use super::super::shell_spec::CommandToolOptions;
@@ -55,6 +56,15 @@ use super::shell_mode_for_environment;
 
 // A byte limit is a conservative hard token bound even for byte-fallback tokenizers.
 const EXEC_COMMAND_REJECTION_MAX_BYTES: usize = 900;
+
+// Hooks only need command and environment selection. Parsing permission paths here
+// would require the execution-only AbsolutePathBufGuard and could skip the hook.
+#[derive(serde::Deserialize)]
+struct ExecCommandHookArgs {
+    cmd: String,
+    #[serde(flatten)]
+    environment: ExecCommandEnvironmentArgs,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCommandHandlerOptions {
@@ -194,15 +204,7 @@ impl ExecCommandHandler {
             ));
         };
         let native_environment_cwd = turn_environment.cwd().clone();
-        let cwd = environment_args
-            .workdir
-            .as_deref()
-            .filter(|workdir| !workdir.is_empty())
-            .map_or_else(
-                || Ok(native_environment_cwd.clone()),
-                |workdir| native_environment_cwd.join(workdir),
-            )
-            .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
+        let cwd = resolve_exec_cwd(&native_environment_cwd, environment_args.workdir.as_deref())?;
         let environment = Arc::clone(&turn_environment.environment);
         let fs = environment.get_filesystem();
 
@@ -524,12 +526,21 @@ impl CoreToolRuntime for ExecCommandHandler {
             return None;
         };
 
-        parse_arguments::<ExecCommandArgs>(arguments)
-            .ok()
-            .map(|args| PreToolUsePayload {
-                tool_name: HookToolName::bash(),
-                tool_input: serde_json::json!({ "command": args.cmd }),
-            })
+        let args = parse_arguments::<ExecCommandHookArgs>(arguments).ok()?;
+        let environment_args = args.environment;
+        let environment = resolve_tool_environment(
+            &invocation.step_context.environments,
+            environment_args.environment_id.as_deref(),
+        )
+        .ok()??;
+        let cwd = resolve_exec_cwd(environment.cwd(), environment_args.workdir.as_deref()).ok()?;
+        Some(PreToolUsePayload {
+            tool_name: HookToolName::bash(),
+            tool_input: serde_json::json!({
+                "command": args.cmd,
+                "cwd": cwd.inferred_native_path_string(),
+            }),
+        })
     }
 
     fn with_updated_hook_input(
@@ -537,6 +548,10 @@ impl CoreToolRuntime for ExecCommandHandler {
         mut invocation: ToolInvocation,
         updated_input: serde_json::Value,
     ) -> Result<ToolInvocation, FunctionCallError> {
+        let original_input = self.pre_tool_use_payload(&invocation).ok_or_else(|| {
+            FunctionCallError::RespondToModel("cannot resolve exec_command hook cwd".to_string())
+        })?;
+        validate_hook_cwd(&updated_input, &original_input.tool_input)?;
         let ToolPayload::Function { arguments } = invocation.payload else {
             return Err(FunctionCallError::RespondToModel(
                 "hook input rewrite received unsupported exec_command payload".to_string(),
@@ -569,3 +584,40 @@ fn emit_unified_exec_tty_metric(session_telemetry: &SessionTelemetry, tty: bool)
         &[("tty", if tty { "true" } else { "false" })],
     );
 }
+
+// Resolve once using the selected executor's URI semantics, shared by execution and hooks.
+fn resolve_exec_cwd(base: &PathUri, workdir: Option<&str>) -> Result<PathUri, FunctionCallError> {
+    workdir.filter(|workdir| !workdir.is_empty()).map_or_else(
+        || Ok(base.clone()),
+        |workdir| {
+            base.join(workdir)
+                .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
+        },
+    )
+}
+
+fn validate_hook_cwd(
+    updated_input: &serde_json::Value,
+    original_input: &serde_json::Value,
+) -> Result<(), FunctionCallError> {
+    // Hooks may rewrite commands, but must not authorize one cwd then execute in another.
+    for field in ["cwd", "workdir"] {
+        if let Some(value) = updated_input.get(field)
+            && Some(value) != original_input.get("cwd")
+        {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "exec_command hooks cannot change {field}"
+            )));
+        }
+    }
+    if updated_input.get("environment_id").is_some() {
+        return Err(FunctionCallError::RespondToModel(
+            "exec_command hooks cannot change environment_id".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "exec_command_hook_cwd_tests.rs"]
+mod hook_cwd_tests;

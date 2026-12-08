@@ -382,6 +382,12 @@ async fn exec_command_pre_tool_use_payload_uses_raw_command() {
     let turn = Arc::new(turn);
     let handler = ExecCommandHandler::default();
 
+    let cwd = StepContext::for_test(Arc::clone(&turn))
+        .environments
+        .primary()
+        .expect("primary environment")
+        .cwd()
+        .inferred_native_path_string();
     assert_eq!(
         handler.pre_tool_use_payload(&ToolInvocation {
             session: session.into(),
@@ -396,7 +402,7 @@ async fn exec_command_pre_tool_use_payload_uses_raw_command() {
         }),
         Some(crate::tools::registry::PreToolUsePayload {
             tool_name: HookToolName::bash(),
-            tool_input: serde_json::json!({ "command": "printf exec command" }),
+            tool_input: serde_json::json!({ "command": "printf exec command", "cwd": cwd }),
         })
     );
 }
@@ -605,4 +611,141 @@ async fn write_stdin_post_tool_use_payload_keeps_parallel_session_metadata_separ
             }),
         ]
     );
+}
+
+#[tokio::test]
+async fn exec_command_hook_cwd_matches_execution_and_rejects_cwd_rewrites() {
+    let handler = ExecCommandHandler::default();
+    for workdir in [
+        None,
+        Some(""),
+        Some("child"),
+        Some("../other"),
+        Some("/absolute/project"),
+    ] {
+        let args = serde_json::json!({"cmd": "printf original", "workdir": workdir});
+        let invocation = invocation_for_payload(
+            "exec_command",
+            "hook-cwd",
+            ToolPayload::Function {
+                arguments: args.to_string(),
+            },
+        )
+        .await;
+        let base = invocation
+            .step_context
+            .environments
+            .primary()
+            .unwrap()
+            .cwd();
+        let expected = match workdir.filter(|value| !value.is_empty()) {
+            Some(value) => base.join(value).unwrap(),
+            None => base.clone(),
+        }
+        .inferred_native_path_string();
+        let payload = handler.pre_tool_use_payload(&invocation).unwrap();
+        assert_eq!(
+            payload.tool_input,
+            serde_json::json!({"command": "printf original", "cwd": expected})
+        );
+        for field in ["cwd", "workdir"] {
+            let mut updated = serde_json::json!({"command": "printf changed"});
+            updated[field] = serde_json::json!("unapproved-cwd");
+            assert!(
+                handler
+                    .with_updated_hook_input(invocation.clone(), updated)
+                    .is_err()
+            );
+        }
+        let updated = handler
+            .with_updated_hook_input(invocation, serde_json::json!({"command": "printf changed"}))
+            .unwrap();
+        let ToolPayload::Function { arguments } = updated.payload else {
+            panic!("function payload");
+        };
+        let mut expected_args = args;
+        expected_args["cmd"] = serde_json::json!("printf changed");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+            expected_args
+        );
+    }
+}
+
+#[tokio::test]
+async fn exec_command_hook_payload_keeps_relative_permission_arguments_opaque() {
+    let args = serde_json::json!({
+        "cmd": "printf original",
+        "workdir": "child",
+        "additional_permissions": {"file_system": {"read": ["relative"]}},
+    });
+    let invocation = invocation_for_payload(
+        "exec_command",
+        "hook-relative-permissions",
+        ToolPayload::Function {
+            arguments: args.to_string(),
+        },
+    )
+    .await;
+    let expected_cwd = invocation
+        .step_context
+        .environments
+        .primary()
+        .unwrap()
+        .cwd()
+        .join("child")
+        .unwrap()
+        .inferred_native_path_string();
+    let handler = ExecCommandHandler::default();
+    assert_eq!(
+        handler
+            .pre_tool_use_payload(&invocation)
+            .unwrap()
+            .tool_input,
+        serde_json::json!({"command": "printf original", "cwd": expected_cwd})
+    );
+    let updated = handler
+        .with_updated_hook_input(invocation, serde_json::json!({"command": "printf changed"}))
+        .unwrap();
+    let ToolPayload::Function { arguments } = updated.payload else {
+        panic!("function payload");
+    };
+    let mut expected_args = args;
+    expected_args["cmd"] = serde_json::json!("printf changed");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+        expected_args
+    );
+}
+
+#[tokio::test]
+async fn exec_command_hook_rejects_malformed_command_environment_and_workdir() {
+    let handler = ExecCommandHandler::default();
+    for args in [
+        serde_json::json!({"cmd": null}),
+        serde_json::json!({"cmd": 7}),
+        serde_json::json!({"workdir": "child"}),
+        serde_json::json!({"cmd": "printf harmless", "environment_id": 7}),
+        serde_json::json!({"cmd": "printf harmless", "environment_id": "unknown-environment"}),
+        serde_json::json!({"cmd": "printf harmless", "workdir": ["child"]}),
+    ] {
+        let invocation = invocation_for_payload(
+            "exec_command",
+            "hook-malformed",
+            ToolPayload::Function {
+                arguments: args.to_string(),
+            },
+        )
+        .await;
+        assert!(handler.pre_tool_use_payload(&invocation).is_none());
+        assert!(
+            handler
+                .with_updated_hook_input(
+                    invocation.clone(),
+                    serde_json::json!({"command": "printf changed"})
+                )
+                .is_err()
+        );
+        assert!(handler.handle(invocation).await.is_err());
+    }
 }
